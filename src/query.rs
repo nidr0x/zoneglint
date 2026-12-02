@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
@@ -13,6 +15,7 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::cli::SortBy;
 use crate::servers::DnsServer;
 
 const MAX_CONCURRENT_QUERIES: usize = 32;
@@ -95,6 +98,7 @@ pub struct ServerResult {
     pub response_code: Option<String>,
     pub latency_ms: u64,
     pub error: Option<String>,
+    pub matched_expectation: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -112,6 +116,15 @@ pub struct OutcomeGroup {
     pub percentage: f64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct LatencySummary {
+    pub min_ms: Option<u64>,
+    pub p50_ms: Option<u64>,
+    pub avg_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PropagationSummary {
     pub propagated: usize,
@@ -119,6 +132,11 @@ pub struct PropagationSummary {
     pub percentage: f64,
     pub consensus: Option<String>,
     pub groups: Vec<OutcomeGroup>,
+    pub latency: LatencySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_matches: Option<usize>,
 }
 
 pub async fn run_queries(
@@ -176,7 +194,15 @@ async fn query_one(
     options.attempts = 1;
     options.try_tcp_on_error = true;
     options.use_hosts_file = ResolveHosts::Never;
-    let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(server.ip)]);
+    let mut udp = ConnectionConfig::udp();
+    udp.port = server.port;
+    let mut tcp = ConnectionConfig::tcp();
+    tcp.port = server.port;
+    let config = ResolverConfig::from_name_servers(vec![NameServerConfig::new(
+        server.ip,
+        true,
+        vec![udp, tcp],
+    )]);
     let resolver = match Resolver::builder_with_config(config, TokioRuntimeProvider::default())
         .with_options(options)
         .build()
@@ -192,6 +218,7 @@ async fn query_one(
                 response_code: None,
                 latency_ms: 0,
                 error: Some(error.to_string()),
+                matched_expectation: None,
             };
         }
     };
@@ -257,6 +284,7 @@ async fn query_one(
         response_code,
         latency_ms,
         error,
+        matched_expectation: None,
     }
 }
 
@@ -300,7 +328,139 @@ fn format_outcome(code: &str, records: &[String]) -> String {
     }
 }
 
+fn is_response_code(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_uppercase().as_str(),
+        "NOERROR" | "NXDOMAIN" | "SERVFAIL" | "REFUSED" | "FORMERR" | "NOTIMP"
+    )
+}
+
+pub fn evaluate_expectation(
+    result: &ServerResult,
+    record_type: RecordType,
+    expected: &[String],
+) -> bool {
+    if result.error.is_some() {
+        return false;
+    }
+    expected.iter().all(|raw| {
+        let exp = raw.trim();
+        if is_response_code(exp) {
+            return result
+                .response_code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case(exp));
+        }
+        if record_type == RecordType::Txt {
+            let needle = exp.to_ascii_lowercase();
+            let unquoted_needle = needle.trim_matches('"');
+            return result.records.iter().any(|record| {
+                let hay = record.to_ascii_lowercase();
+                let unquoted_hay = hay.trim_matches('"');
+                hay.contains(&needle) || unquoted_hay.contains(unquoted_needle)
+            });
+        }
+        let normalized = normalize_record(exp.to_owned(), record_type);
+        let normalized_trimmed = normalized.trim_end_matches('.');
+        result.records.iter().any(|record| {
+            record == &normalized || record.trim_end_matches('.') == normalized_trimmed
+        })
+    })
+}
+
+pub fn apply_expectations(
+    results: &mut [ServerResult],
+    record_type: RecordType,
+    expected: &[String],
+) {
+    if expected.is_empty() {
+        for result in results {
+            result.matched_expectation = None;
+        }
+        return;
+    }
+    for result in results {
+        result.matched_expectation = Some(evaluate_expectation(result, record_type, expected));
+    }
+}
+
+pub fn compute_latency_summary(results: &[ServerResult]) -> LatencySummary {
+    let mut latencies: Vec<u64> = results
+        .iter()
+        .filter(|result| result.error.is_none())
+        .map(|result| result.latency_ms)
+        .collect();
+    if latencies.is_empty() {
+        return LatencySummary::default();
+    }
+    latencies.sort_unstable();
+    let len = latencies.len();
+    let sum: u128 = latencies.iter().map(|&v| u128::from(v)).sum();
+    let p50_idx = (len - 1) / 2;
+    let p95_idx = ((len - 1) * 95) / 100;
+    LatencySummary {
+        min_ms: latencies.first().copied(),
+        p50_ms: latencies.get(p50_idx).copied(),
+        avg_ms: Some((sum / len as u128) as u64),
+        p95_ms: latencies.get(p95_idx).copied(),
+        max_ms: latencies.last().copied(),
+    }
+}
+
+pub fn sort_results(results: &mut [ServerResult], sort: SortBy, consensus: Option<&str>) {
+    match sort {
+        SortBy::Catalog => results.sort_by_key(|r| r.catalog_index),
+        SortBy::Latency => results.sort_by(|a, b| {
+            a.error
+                .is_some()
+                .cmp(&b.error.is_some())
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+                .then_with(|| a.catalog_index.cmp(&b.catalog_index))
+        }),
+        SortBy::Server => results.sort_by(|a, b| {
+            a.server
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.server.name.to_ascii_lowercase())
+                .then_with(|| a.catalog_index.cmp(&b.catalog_index))
+        }),
+        SortBy::Location => results.sort_by(|a, b| {
+            a.server
+                .location
+                .as_deref()
+                .unwrap_or("zzzz")
+                .cmp(b.server.location.as_deref().unwrap_or("zzzz"))
+                .then_with(|| a.catalog_index.cmp(&b.catalog_index))
+        }),
+        SortBy::Status => results.sort_by(|a, b| {
+            let rank = |r: &ServerResult| -> u8 {
+                if r.error.is_some() {
+                    2
+                } else if let Some(matched) = r.matched_expectation {
+                    if matched { 0 } else { 1 }
+                } else if outcome_label(r).as_deref() == consensus && consensus.is_some() {
+                    0
+                } else {
+                    1
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+                .then_with(|| a.catalog_index.cmp(&b.catalog_index))
+        }),
+    }
+}
+
+#[cfg(test)]
 pub fn summarize(results: &[ServerResult]) -> PropagationSummary {
+    summarize_with_expectation(results, &[])
+}
+
+pub fn summarize_with_expectation(
+    results: &[ServerResult],
+    expected: &[String],
+) -> PropagationSummary {
     let mut group_counts = HashMap::<(String, Vec<String>), usize>::new();
     for result in results {
         if let Some(key) = outcome_key(result) {
@@ -333,6 +493,21 @@ pub fn summarize(results: &[ServerResult]) -> PropagationSummary {
     } else {
         groups.first().map(|group| group.outcome.clone())
     };
+    let expected_opt = if expected.is_empty() {
+        None
+    } else {
+        Some(expected.to_vec())
+    };
+    let expected_matches = if expected.is_empty() {
+        None
+    } else {
+        Some(
+            results
+                .iter()
+                .filter(|r| r.matched_expectation == Some(true))
+                .count(),
+        )
+    };
     PropagationSummary {
         propagated: largest,
         total,
@@ -343,6 +518,9 @@ pub fn summarize(results: &[ServerResult]) -> PropagationSummary {
         },
         consensus,
         groups,
+        latency: compute_latency_summary(results),
+        expected: expected_opt,
+        expected_matches,
     }
 }
 
@@ -365,6 +543,7 @@ mod tests {
                 id: name.to_ascii_lowercase(),
                 name: name.to_owned(),
                 ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, index as u8 + 1)),
+                port: 53,
                 location: Some("Global".to_owned()),
             },
             records: records.into_iter().map(str::to_owned).collect(),
@@ -373,6 +552,7 @@ mod tests {
             response_code: response_code.map(str::to_owned),
             latency_ms: 20,
             error: error.map(str::to_owned),
+            matched_expectation: None,
         }
     }
 
@@ -415,5 +595,71 @@ mod tests {
             normalize_record("v=spf1 -all".to_owned(), RecordType::Txt),
             "v=spf1 -all"
         );
+    }
+
+    #[test]
+    fn latency_summary_computes_percentiles() {
+        let mut results = Vec::new();
+        for (idx, ms) in [10u64, 20, 30, 40, 200].into_iter().enumerate() {
+            let mut r = sample_result(idx, "S", vec!["1.1.1.1"], Some("NOERROR"), None);
+            r.latency_ms = ms;
+            results.push(r);
+        }
+        let summary = compute_latency_summary(&results);
+        assert_eq!(summary.min_ms, Some(10));
+        assert_eq!(summary.p50_ms, Some(30));
+        assert_eq!(summary.avg_ms, Some(60));
+        assert_eq!(summary.p95_ms, Some(40));
+        assert_eq!(summary.max_ms, Some(200));
+    }
+
+    #[test]
+    fn evaluate_expectation_handles_ip_txt_and_rcode() {
+        let a_res = sample_result(0, "CF", vec!["93.184.216.34"], Some("NOERROR"), None);
+        assert!(evaluate_expectation(
+            &a_res,
+            RecordType::A,
+            &["93.184.216.34".to_owned()]
+        ));
+        assert!(!evaluate_expectation(
+            &a_res,
+            RecordType::A,
+            &["0.0.0.0".to_owned()]
+        ));
+
+        let txt_res = sample_result(
+            1,
+            "CF",
+            vec!["\"v=spf1 include:_spf.google.com ~all\""],
+            Some("NOERROR"),
+            None,
+        );
+        assert!(evaluate_expectation(
+            &txt_res,
+            RecordType::Txt,
+            &["_spf.google.com".to_owned()]
+        ));
+
+        let nx_res = sample_result(2, "CF", vec![], Some("NXDOMAIN"), None);
+        assert!(evaluate_expectation(
+            &nx_res,
+            RecordType::A,
+            &["nxdomain".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn sort_results_orders_by_latency_and_puts_errors_last() {
+        let mut slow = sample_result(0, "Slow", vec!["1.1.1.1"], Some("NOERROR"), None);
+        slow.latency_ms = 90;
+        let mut fast = sample_result(1, "Fast", vec!["1.1.1.1"], Some("NOERROR"), None);
+        fast.latency_ms = 10;
+        let mut err = sample_result(2, "Err", vec![], None, Some("timeout"));
+        err.latency_ms = 5;
+        let mut results = vec![slow, err, fast];
+        sort_results(&mut results, SortBy::Latency, None);
+        assert_eq!(results[0].server.name, "Fast");
+        assert_eq!(results[1].server.name, "Slow");
+        assert_eq!(results[2].server.name, "Err");
     }
 }

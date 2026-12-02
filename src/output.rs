@@ -67,19 +67,24 @@ pub fn render_table(
     let rows: Vec<TableRow> = results
         .iter()
         .map(|result| {
-            let status = match (
-                result.error.is_some(),
-                outcome_label(result),
-                summary.consensus.as_deref(),
-            ) {
-                (true, _, _) => "failed",
-                (false, Some(label), Some(consensus)) if label == consensus => "agree",
-                (false, Some(_), _) => "split/unknown",
-                _ => "unknown",
+            let status = if result.error.is_some() {
+                "failed"
+            } else if let Some(matched) = result.matched_expectation {
+                if matched { "match" } else { "mismatch" }
+            } else {
+                match (outcome_label(result), summary.consensus.as_deref()) {
+                    (Some(label), Some(consensus)) if label == consensus => "agree",
+                    (Some(_), _) => "split/unknown",
+                    _ => "unknown",
+                }
             };
             TableRow {
                 server: result.server.name.clone(),
-                ip: result.server.ip.to_string(),
+                ip: if result.server.port == 53 {
+                    result.server.ip.to_string()
+                } else {
+                    format!("{}:{}", result.server.ip, result.server.port)
+                },
                 location: result.server.location.as_deref().unwrap_or("—").to_owned(),
                 detail: format_detail(result),
                 ttl: format_ttl(result.ttl),
@@ -166,6 +171,25 @@ pub fn render_table(
             .collect();
         output.push_str(&format!("Groups: {}\n", breakdown.join(" · ")));
     }
+    if let (Some(min), Some(p50), Some(avg), Some(p95), Some(max)) = (
+        summary.latency.min_ms,
+        summary.latency.p50_ms,
+        summary.latency.avg_ms,
+        summary.latency.p95_ms,
+        summary.latency.max_ms,
+    ) {
+        output.push_str(&format!(
+            "Latency: min {min} ms · p50 {p50} ms · avg {avg} ms · p95 {p95} ms · max {max} ms\n"
+        ));
+    }
+    if let (Some(expected), Some(matches)) = (&summary.expected, summary.expected_matches) {
+        output.push_str(&format!(
+            "Expected: {}/{} matched ({})\n",
+            matches,
+            summary.total,
+            expected.join(", ")
+        ));
+    }
     output
 }
 
@@ -187,6 +211,7 @@ struct JsonResult<'a> {
     server_id: &'a str,
     server: &'a str,
     ip: IpAddr,
+    port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<&'a str>,
     records: &'a [String],
@@ -199,20 +224,22 @@ struct JsonResult<'a> {
     response_code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_expectation: Option<bool>,
 }
 
-pub fn render_json(
-    domain: &str,
+fn build_json_document<'a>(
+    domain: &'a str,
     record_type: RecordType,
     timestamp: OffsetDateTime,
-    results: &[ServerResult],
-    summary: &PropagationSummary,
-) -> Result<String> {
+    results: &'a [ServerResult],
+    summary: &'a PropagationSummary,
+) -> Result<JsonDocument<'a>> {
     let timestamp = timestamp
         .to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .context("could not format UTC timestamp")?;
-    let document = JsonDocument {
+    Ok(JsonDocument {
         domain,
         record_type: record_type.as_str(),
         timestamp,
@@ -222,6 +249,7 @@ pub fn render_json(
                 server_id: &result.server.id,
                 server: &result.server.name,
                 ip: result.server.ip,
+                port: result.server.port,
                 location: result.server.location.as_deref(),
                 records: &result.records,
                 ttl: result.ttl,
@@ -229,11 +257,33 @@ pub fn render_json(
                 latency_ms: result.latency_ms,
                 response_code: result.response_code.as_deref(),
                 error: result.error.as_deref(),
+                matched_expectation: result.matched_expectation,
             })
             .collect(),
         propagation: summary,
-    };
+    })
+}
+
+pub fn render_json(
+    domain: &str,
+    record_type: RecordType,
+    timestamp: OffsetDateTime,
+    results: &[ServerResult],
+    summary: &PropagationSummary,
+) -> Result<String> {
+    let document = build_json_document(domain, record_type, timestamp, results, summary)?;
     serde_json::to_string_pretty(&document).context("could not serialize DNS results")
+}
+
+pub fn render_json_line(
+    domain: &str,
+    record_type: RecordType,
+    timestamp: OffsetDateTime,
+    results: &[ServerResult],
+    summary: &PropagationSummary,
+) -> Result<String> {
+    let document = build_json_document(domain, record_type, timestamp, results, summary)?;
+    serde_json::to_string(&document).context("could not serialize DNS results")
 }
 
 #[cfg(test)]
@@ -254,6 +304,7 @@ mod tests {
                     id: "cloudflare".to_owned(),
                     name: "Cloudflare".to_owned(),
                     ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    port: 53,
                     location: Some("Global".to_owned()),
                 },
                 records: vec![long_txt.to_owned()],
@@ -262,6 +313,7 @@ mod tests {
                 response_code: Some("NOERROR".to_owned()),
                 latency_ms: 12,
                 error: None,
+                matched_expectation: None,
             },
             ServerResult {
                 catalog_index: 1,
@@ -269,6 +321,7 @@ mod tests {
                     id: "google".to_owned(),
                     name: "Google Public DNS".to_owned(),
                     ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                    port: 53,
                     location: Some("Global".to_owned()),
                 },
                 records: vec!["\"v=spf1 -all\"".to_owned()],
@@ -277,6 +330,7 @@ mod tests {
                 response_code: Some("NOERROR".to_owned()),
                 latency_ms: 25,
                 error: None,
+                matched_expectation: None,
             },
         ];
         let summary = summarize(&results);
@@ -301,6 +355,7 @@ mod tests {
                 id: "cloudflare".to_owned(),
                 name: "Cloudflare".to_owned(),
                 ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                port: 53,
                 location: Some("Global".to_owned()),
             },
             records: vec!["93.184.216.34".to_owned()],
@@ -309,6 +364,7 @@ mod tests {
             response_code: Some("NOERROR".to_owned()),
             latency_ms: 14,
             error: None,
+            matched_expectation: None,
         }];
         let summary = summarize(&results);
         let json = render_json(
