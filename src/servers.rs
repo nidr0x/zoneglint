@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::cli::Transport;
+
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
@@ -15,6 +17,48 @@ pub struct DnsServer {
     pub ip: IpAddr,
     pub port: u16,
     pub location: Option<String>,
+    pub tls_dns_name: Option<String>,
+    pub doh_path: Option<String>,
+    pub is_authoritative: bool,
+}
+
+impl DnsServer {
+    pub fn plain(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        ip: IpAddr,
+        port: u16,
+        location: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ip,
+            port,
+            location,
+            tls_dns_name: None,
+            doh_path: None,
+            is_authoritative: false,
+        }
+    }
+}
+
+pub fn filter_for_transport(
+    servers: Vec<DnsServer>,
+    transport: Transport,
+) -> (Vec<DnsServer>, usize) {
+    match transport {
+        Transport::Udp | Transport::Tcp => (servers, 0),
+        Transport::Dot | Transport::Doh => {
+            let total = servers.len();
+            let usable: Vec<DnsServer> = servers
+                .into_iter()
+                .filter(|s| s.is_authoritative || s.tls_dns_name.is_some())
+                .collect();
+            let skipped = total - usable.len();
+            (usable, skipped)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -27,36 +71,127 @@ pub struct FetchOptions {
 
 pub fn built_in_servers() -> Vec<DnsServer> {
     let entries = [
-        ("google", "Google Public DNS", "8.8.8.8", "Global"),
-        ("google", "Google Public DNS", "8.8.4.4", "Global"),
-        ("cloudflare", "Cloudflare", "1.1.1.1", "Global"),
-        ("cloudflare", "Cloudflare", "1.0.0.1", "Global"),
-        ("quad9", "Quad9", "9.9.9.9", "Global"),
-        ("quad9", "Quad9", "149.112.112.112", "Global"),
-        ("opendns", "OpenDNS", "208.67.222.222", "Global"),
-        ("opendns", "OpenDNS", "208.67.220.220", "Global"),
-        ("level3", "Lumen / Level3", "205.171.202.25", "US"),
+        (
+            "google",
+            "Google Public DNS",
+            "8.8.8.8",
+            "Global",
+            Some("dns.google"),
+            Some("/dns-query"),
+        ),
+        (
+            "google",
+            "Google Public DNS",
+            "8.8.4.4",
+            "Global",
+            Some("dns.google"),
+            Some("/dns-query"),
+        ),
+        (
+            "cloudflare",
+            "Cloudflare",
+            "1.1.1.1",
+            "Global",
+            Some("cloudflare-dns.com"),
+            Some("/dns-query"),
+        ),
+        (
+            "cloudflare",
+            "Cloudflare",
+            "1.0.0.1",
+            "Global",
+            Some("cloudflare-dns.com"),
+            Some("/dns-query"),
+        ),
+        (
+            "quad9",
+            "Quad9",
+            "9.9.9.9",
+            "Global",
+            Some("dns.quad9.net"),
+            Some("/dns-query"),
+        ),
+        (
+            "quad9",
+            "Quad9",
+            "149.112.112.112",
+            "Global",
+            Some("dns.quad9.net"),
+            Some("/dns-query"),
+        ),
+        (
+            "opendns",
+            "OpenDNS",
+            "208.67.222.222",
+            "Global",
+            Some("dns.opendns.com"),
+            Some("/dns-query"),
+        ),
+        (
+            "opendns",
+            "OpenDNS",
+            "208.67.220.220",
+            "Global",
+            Some("dns.opendns.com"),
+            Some("/dns-query"),
+        ),
+        (
+            "level3",
+            "Lumen / Level3",
+            "205.171.202.25",
+            "US",
+            None,
+            None,
+        ),
         (
             "verisign",
             "Verisign Public DNS (legacy)",
             "64.6.64.6",
             "Global",
+            None,
+            None,
         ),
-        ("comodo", "Comodo Secure DNS", "8.26.56.26", "Global"),
-        ("dnswatch", "DNS.WATCH", "84.200.69.80", "Global"),
-        ("alidns", "AliDNS", "223.5.5.5", "China"),
-        ("114dns", "114DNS", "114.114.114.114", "China"),
+        (
+            "comodo",
+            "Comodo Secure DNS",
+            "8.26.56.26",
+            "Global",
+            None,
+            None,
+        ),
+        (
+            "dnswatch",
+            "DNS.WATCH",
+            "84.200.69.80",
+            "Global",
+            None,
+            None,
+        ),
+        (
+            "alidns",
+            "AliDNS",
+            "223.5.5.5",
+            "China",
+            Some("dns.alidns.com"),
+            Some("/dns-query"),
+        ),
+        ("114dns", "114DNS", "114.114.114.114", "China", None, None),
     ];
 
     entries
         .into_iter()
-        .map(|(id, name, address, location)| DnsServer {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            ip: address.parse().expect("catalog contains valid IP literals"),
-            port: 53,
-            location: Some(location.to_owned()),
-        })
+        .map(
+            |(id, name, address, location, tls_name, doh_path)| DnsServer {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                ip: address.parse().expect("catalog contains valid IP literals"),
+                port: 53,
+                location: Some(location.to_owned()),
+                tls_dns_name: tls_name.map(str::to_owned),
+                doh_path: doh_path.map(str::to_owned),
+                is_authoritative: false,
+            },
+        )
         .collect()
 }
 
@@ -121,13 +256,13 @@ pub fn parse_custom_server(raw: &str) -> Result<DnsServer> {
         }
     });
 
-    Ok(DnsServer {
-        id: "custom".to_owned(),
+    Ok(DnsServer::plain(
+        "custom",
         name,
         ip,
         port,
-        location: Some("Custom".to_owned()),
-    })
+        Some("Custom".to_owned()),
+    ))
 }
 
 fn parse_ip_and_port(endpoint: &str) -> Result<(IpAddr, u16)> {
@@ -151,17 +286,17 @@ pub fn system_servers() -> Result<Vec<DnsServer>> {
     for ns in config.name_servers() {
         let port = ns.connections.first().map_or(53, |conn| conn.port);
         if seen.insert((ns.ip, port)) {
-            servers.push(DnsServer {
-                id: "system".to_owned(),
-                name: if port == 53 {
+            servers.push(DnsServer::plain(
+                "system",
+                if port == 53 {
                     format!("System ({})", ns.ip)
                 } else {
                     format!("System ({}:{port})", ns.ip)
                 },
-                ip: ns.ip,
+                ns.ip,
                 port,
-                location: Some("System".to_owned()),
-            });
+                Some("System".to_owned()),
+            ));
         }
     }
     Ok(servers)
@@ -199,13 +334,13 @@ pub fn load_servers_file(path: &Path) -> Result<Vec<DnsServer>> {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("File ({ip})"));
-            servers.push(DnsServer {
-                id: "file".to_owned(),
+            servers.push(DnsServer::plain(
+                "file",
                 name,
                 ip,
                 port,
-                location: entry.location.filter(|s| !s.trim().is_empty()),
-            });
+                entry.location.filter(|s| !s.trim().is_empty()),
+            ));
         }
         return Ok(servers);
     }
@@ -220,13 +355,13 @@ pub fn load_servers_file(path: &Path) -> Result<Vec<DnsServer>> {
         match parts.as_slice() {
             [endpoint] => {
                 let (ip, port) = parse_ip_and_port(endpoint)?;
-                servers.push(DnsServer {
-                    id: "file".to_owned(),
-                    name: format!("File ({ip})"),
+                servers.push(DnsServer::plain(
+                    "file",
+                    format!("File ({ip})"),
                     ip,
                     port,
-                    location: None,
-                });
+                    None,
+                ));
             }
             [name, endpoint] | [name, endpoint, _] => {
                 let (ip, port) = parse_ip_and_port(endpoint)?;
@@ -240,13 +375,7 @@ pub fn load_servers_file(path: &Path) -> Result<Vec<DnsServer>> {
                 } else {
                     (*name).to_owned()
                 };
-                servers.push(DnsServer {
-                    id: "file".to_owned(),
-                    name: display_name,
-                    ip,
-                    port,
-                    location,
-                });
+                servers.push(DnsServer::plain("file", display_name, ip, port, location));
             }
             _ => bail!(
                 "invalid line {} in {}: expected IP[:PORT] or NAME,IP[:PORT][,LOCATION]",
@@ -467,13 +596,7 @@ pub fn select_from_public_dns_csv(body: &str, options: &FetchOptions) -> Result<
             .push(Candidate {
                 reliability,
                 country,
-                server: DnsServer {
-                    id: "public-dns-info".to_owned(),
-                    name,
-                    ip: address,
-                    port: 53,
-                    location,
-                },
+                server: DnsServer::plain("public-dns-info", name, address, 53, location),
             });
     }
 
@@ -636,5 +759,16 @@ ip_address,name,as_org,country_code,city,reliability
         assert_eq!(parsed[1].port, 5353);
         assert_eq!(parsed[1].location.as_deref(), Some("LAN"));
         let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn filter_for_transport_keeps_only_dot_doh_capable_resolvers() {
+        let all = built_in_servers();
+        let (usable, skipped) = filter_for_transport(all.clone(), Transport::Doh);
+        assert_eq!(usable.len(), 9);
+        assert_eq!(skipped, all.len() - 9);
+        let (udp_all, udp_skipped) = filter_for_transport(all.clone(), Transport::Udp);
+        assert_eq!(udp_all.len(), all.len());
+        assert_eq!(udp_skipped, 0);
     }
 }

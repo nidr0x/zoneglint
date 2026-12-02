@@ -5,6 +5,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::cli::Transport;
 use crate::query::{PropagationSummary, QueryEvent, RecordType, ServerResult, outcome_label};
 
 pub async fn collect_results(
@@ -18,11 +19,16 @@ pub async fn collect_results(
                 eprintln!("warning: public resolver discovery failed: {msg}");
             }
             QueryEvent::Completed(result) => {
-                results.push(result);
+                results.push(*result);
             }
         }
     }
-    results.sort_by_key(|result| result.catalog_index);
+    results.sort_by(|a, b| {
+        b.server
+            .is_authoritative
+            .cmp(&a.server.is_authoritative)
+            .then_with(|| a.catalog_index.cmp(&b.catalog_index))
+    });
     results
 }
 
@@ -33,10 +39,11 @@ fn format_detail(result: &ServerResult) -> String {
     let Some(code) = &result.response_code else {
         return "no response".to_owned();
     };
+    let ad_badge = if result.authentic_data { " [AD]" } else { "" };
     let mut base = if result.records.is_empty() {
-        format!("{code} (no records)")
+        format!("{code}{ad_badge} (no records)")
     } else {
-        format!("{code}: {}", result.records.join(", "))
+        format!("{code}{ad_badge}: {}", result.records.join(", "))
     };
     if !result.cname_chain.is_empty() {
         base.push_str(&format!(" (via {})", result.cname_chain.join(" -> ")));
@@ -51,6 +58,7 @@ fn format_ttl(ttl: Option<u32>) -> String {
 pub fn render_table(
     domain: &str,
     record_type: RecordType,
+    transport: Transport,
     results: &[ServerResult],
     summary: &PropagationSummary,
 ) -> String {
@@ -69,6 +77,8 @@ pub fn render_table(
         .map(|result| {
             let status = if result.error.is_some() {
                 "failed"
+            } else if result.server.is_authoritative {
+                "auth"
             } else if let Some(matched) = result.matched_expectation {
                 if matched { "match" } else { "mismatch" }
             } else {
@@ -137,7 +147,12 @@ pub fn render_table(
         .unwrap_or(0)
         .max("STATUS".len());
 
-    let mut output = format!("Zoneglint · {} {}\n", domain, record_type.as_str());
+    let mut output = format!(
+        "Zoneglint · {} {} ({})\n",
+        domain,
+        record_type.as_str(),
+        transport.as_str()
+    );
     output.push_str(&format!(
         "{:<w_server$}  {:<w_ip$}  {:<w_loc$}  {:<w_detail$}  {:>w_ttl$}  {:>w_lat$}  {:<w_status$}\n",
         "SERVER", "IP", "LOCATION", "RESULT", "TTL", "LATENCY", "STATUS"
@@ -171,6 +186,14 @@ pub fn render_table(
             .collect();
         output.push_str(&format!("Groups: {}\n", breakdown.join(" · ")));
     }
+    if let Some(matches_auth) = summary.matches_authoritative {
+        let label = if matches_auth {
+            "matches recursive consensus"
+        } else {
+            "differs from recursive consensus"
+        };
+        output.push_str(&format!("Authoritative: {label}\n"));
+    }
     if let (Some(min), Some(p50), Some(avg), Some(p95), Some(max)) = (
         summary.latency.min_ms,
         summary.latency.p50_ms,
@@ -197,11 +220,31 @@ fn str_slice_is_empty(values: &&[String]) -> bool {
     values.is_empty()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize)]
 struct JsonDocument<'a> {
     domain: &'a str,
     record_type: &'static str,
+    transport: &'static str,
     timestamp: String,
+    results: Vec<JsonResult<'a>>,
+    propagation: &'a PropagationSummary,
+}
+
+#[derive(Serialize)]
+struct MultiJsonDocument<'a> {
+    domain: &'a str,
+    transport: &'static str,
+    timestamp: String,
+    queries: Vec<MultiJsonEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct MultiJsonEntry<'a> {
+    record_type: &'static str,
     results: Vec<JsonResult<'a>>,
     propagation: &'a PropagationSummary,
 }
@@ -214,11 +257,15 @@ struct JsonResult<'a> {
     port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    authoritative: bool,
     records: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl: Option<u32>,
     #[serde(skip_serializing_if = "str_slice_is_empty")]
     cname_chain: &'a [String],
+    #[serde(skip_serializing_if = "is_false")]
+    authentic_data: bool,
     latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_code: Option<&'a str>,
@@ -228,62 +275,77 @@ struct JsonResult<'a> {
     matched_expectation: Option<bool>,
 }
 
-fn build_json_document<'a>(
-    domain: &'a str,
-    record_type: RecordType,
+fn map_json_results(results: &[ServerResult]) -> Vec<JsonResult<'_>> {
+    results
+        .iter()
+        .map(|result| JsonResult {
+            server_id: &result.server.id,
+            server: &result.server.name,
+            ip: result.server.ip,
+            port: result.server.port,
+            location: result.server.location.as_deref(),
+            authoritative: result.server.is_authoritative,
+            records: &result.records,
+            ttl: result.ttl,
+            cname_chain: &result.cname_chain,
+            authentic_data: result.authentic_data,
+            latency_ms: result.latency_ms,
+            response_code: result.response_code.as_deref(),
+            error: result.error.as_deref(),
+            matched_expectation: result.matched_expectation,
+        })
+        .collect()
+}
+
+pub fn render_json_bundle(
+    domain: &str,
+    transport: Transport,
     timestamp: OffsetDateTime,
-    results: &'a [ServerResult],
-    summary: &'a PropagationSummary,
-) -> Result<JsonDocument<'a>> {
+    sections: &[(RecordType, Vec<ServerResult>, PropagationSummary)],
+    pretty: bool,
+) -> Result<String> {
     let timestamp = timestamp
         .to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .context("could not format UTC timestamp")?;
-    Ok(JsonDocument {
+
+    if sections.len() == 1 {
+        let (record_type, results, summary) = &sections[0];
+        let document = JsonDocument {
+            domain,
+            record_type: record_type.as_str(),
+            transport: transport.as_str(),
+            timestamp,
+            results: map_json_results(results),
+            propagation: summary,
+        };
+        return if pretty {
+            serde_json::to_string_pretty(&document)
+        } else {
+            serde_json::to_string(&document)
+        }
+        .context("could not serialize DNS results");
+    }
+
+    let document = MultiJsonDocument {
         domain,
-        record_type: record_type.as_str(),
+        transport: transport.as_str(),
         timestamp,
-        results: results
+        queries: sections
             .iter()
-            .map(|result| JsonResult {
-                server_id: &result.server.id,
-                server: &result.server.name,
-                ip: result.server.ip,
-                port: result.server.port,
-                location: result.server.location.as_deref(),
-                records: &result.records,
-                ttl: result.ttl,
-                cname_chain: &result.cname_chain,
-                latency_ms: result.latency_ms,
-                response_code: result.response_code.as_deref(),
-                error: result.error.as_deref(),
-                matched_expectation: result.matched_expectation,
+            .map(|(record_type, results, summary)| MultiJsonEntry {
+                record_type: record_type.as_str(),
+                results: map_json_results(results),
+                propagation: summary,
             })
             .collect(),
-        propagation: summary,
-    })
-}
-
-pub fn render_json(
-    domain: &str,
-    record_type: RecordType,
-    timestamp: OffsetDateTime,
-    results: &[ServerResult],
-    summary: &PropagationSummary,
-) -> Result<String> {
-    let document = build_json_document(domain, record_type, timestamp, results, summary)?;
-    serde_json::to_string_pretty(&document).context("could not serialize DNS results")
-}
-
-pub fn render_json_line(
-    domain: &str,
-    record_type: RecordType,
-    timestamp: OffsetDateTime,
-    results: &[ServerResult],
-    summary: &PropagationSummary,
-) -> Result<String> {
-    let document = build_json_document(domain, record_type, timestamp, results, summary)?;
-    serde_json::to_string(&document).context("could not serialize DNS results")
+    };
+    if pretty {
+        serde_json::to_string_pretty(&document)
+    } else {
+        serde_json::to_string(&document)
+    }
+    .context("could not serialize DNS results")
 }
 
 #[cfg(test)]
@@ -300,41 +362,53 @@ mod tests {
         let results = vec![
             ServerResult {
                 catalog_index: 0,
-                server: DnsServer {
-                    id: "cloudflare".to_owned(),
-                    name: "Cloudflare".to_owned(),
-                    ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-                    port: 53,
-                    location: Some("Global".to_owned()),
-                },
+                record_type: RecordType::Txt,
+                server: DnsServer::plain(
+                    "cloudflare",
+                    "Cloudflare",
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    53,
+                    Some("Global".to_owned()),
+                ),
                 records: vec![long_txt.to_owned()],
                 ttl: Some(300),
                 cname_chain: vec!["alias.example.com.".to_owned()],
                 response_code: Some("NOERROR".to_owned()),
+                authentic_data: true,
                 latency_ms: 12,
                 error: None,
                 matched_expectation: None,
             },
             ServerResult {
                 catalog_index: 1,
-                server: DnsServer {
-                    id: "google".to_owned(),
-                    name: "Google Public DNS".to_owned(),
-                    ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-                    port: 53,
-                    location: Some("Global".to_owned()),
-                },
+                record_type: RecordType::Txt,
+                server: DnsServer::plain(
+                    "google",
+                    "Google Public DNS",
+                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                    53,
+                    Some("Global".to_owned()),
+                ),
                 records: vec!["\"v=spf1 -all\"".to_owned()],
                 ttl: Some(60),
                 cname_chain: Vec::new(),
                 response_code: Some("NOERROR".to_owned()),
+                authentic_data: false,
                 latency_ms: 25,
                 error: None,
                 matched_expectation: None,
             },
         ];
         let summary = summarize(&results);
-        let table = render_table("example.com", RecordType::Txt, &results, &summary);
+        let table = render_table(
+            "example.com",
+            RecordType::Txt,
+            Transport::Doh,
+            &results,
+            &summary,
+        );
+        assert!(table.contains("(DoH)"));
+        assert!(table.contains("[AD]"));
         assert!(table.contains("TTL"));
         assert!(table.contains("300s"));
         assert!(table.contains("(via alias.example.com.)"));
@@ -351,33 +425,36 @@ mod tests {
     fn render_json_includes_ttl_server_id_and_groups() {
         let results = vec![ServerResult {
             catalog_index: 0,
-            server: DnsServer {
-                id: "cloudflare".to_owned(),
-                name: "Cloudflare".to_owned(),
-                ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-                port: 53,
-                location: Some("Global".to_owned()),
-            },
+            record_type: RecordType::A,
+            server: DnsServer::plain(
+                "cloudflare",
+                "Cloudflare",
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                53,
+                Some("Global".to_owned()),
+            ),
             records: vec!["93.184.216.34".to_owned()],
             ttl: Some(600),
             cname_chain: Vec::new(),
             response_code: Some("NOERROR".to_owned()),
+            authentic_data: true,
             latency_ms: 14,
             error: None,
             matched_expectation: None,
         }];
         let summary = summarize(&results);
-        let json = render_json(
+        let json = render_json_bundle(
             "example.com",
-            RecordType::A,
+            Transport::Udp,
             OffsetDateTime::UNIX_EPOCH,
-            &results,
-            &summary,
+            &[(RecordType::A, results, summary)],
+            true,
         )
         .expect("JSON renders");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed["results"][0]["server_id"], "cloudflare");
         assert_eq!(parsed["results"][0]["ttl"], 600);
+        assert_eq!(parsed["results"][0]["authentic_data"], true);
         assert_eq!(parsed["propagation"]["groups"][0]["count"], 1);
     }
 }

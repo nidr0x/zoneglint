@@ -11,8 +11,9 @@ anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 csv = "1.4"
 crossterm = "0.29"
-hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["https-aws-lc-rs", "rustls-platform-verifier", "system-config", "tls-aws-lc-rs", "tokio"] }
 humantime = "2"
+idna = "1"
 ratatui = { version = "0.30", features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
