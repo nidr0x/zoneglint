@@ -31,8 +31,8 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<ExitCode> {
     let args = Args::parse();
-    let domain = cli::validate_domain(&args.domain)?;
-    let record_type = RecordType::try_from(args.record_type.as_str())?;
+    let record_types = cli::parse_record_types(&args.record_types)?;
+    let (domain_label, domain) = cli::validate_domain(&args.domain, &record_types)?;
 
     let mut base_servers =
         servers::filter_servers(&servers::built_in_servers(), args.servers.as_deref())?;
@@ -65,9 +65,9 @@ async fn run() -> Result<ExitCode> {
         None
     };
 
-    if base_servers.is_empty() && fetch_options.is_none() {
+    if base_servers.is_empty() && fetch_options.is_none() && !args.authoritative {
         bail!(
-            "no DNS resolvers selected; specify --servers, --server, --include-system, --servers-file, or --fetch"
+            "no DNS resolvers selected; specify --servers, --server, --include-system, --servers-file, --fetch, or --authoritative"
         );
     }
 
@@ -77,16 +77,20 @@ async fn run() -> Result<ExitCode> {
     let results = match mode {
         OutputMode::Interactive => {
             tui::run(TuiConfig {
-                domain_label: args.domain.clone(),
+                domain_label,
                 domain,
-                record_type,
+                record_types: record_types.clone(),
                 base_servers,
                 fetch_options,
+                transport: args.transport,
+                authoritative: args.authoritative,
+                include_ipv6: args.ipv6,
                 timeout: args.timeout,
                 watch: args.watch,
                 until_propagated: args.until_propagated,
                 expected: args.expect.clone(),
                 sort: args.sort,
+                interactive: args.interactive,
                 color_enabled,
             })
             .await?
@@ -95,8 +99,9 @@ async fn run() -> Result<ExitCode> {
             run_non_interactive(
                 &args,
                 mode,
+                &domain_label,
                 domain,
-                record_type,
+                &record_types,
                 base_servers,
                 fetch_options,
             )
@@ -104,25 +109,44 @@ async fn run() -> Result<ExitCode> {
         }
     };
 
-    let summary = query::summarize_with_expectation(&results, &args.expect);
-    let any_success = results.iter().any(|r| r.error.is_none());
-    let expect_ok = args.expect.is_empty() || summary.expected_matches == Some(summary.total);
-
-    if results.is_empty() || !any_success || !expect_ok {
-        Ok(ExitCode::FAILURE)
-    } else {
-        Ok(ExitCode::SUCCESS)
+    if results.is_empty() || !results.iter().any(|r| r.error.is_none()) {
+        return Ok(ExitCode::FAILURE);
     }
+    if !args.expect.is_empty() {
+        for &rt in &record_types {
+            let section: Vec<_> = results
+                .iter()
+                .filter(|r| r.record_type == rt)
+                .cloned()
+                .collect();
+            let summary = query::summarize_with_expectation(&section, &args.expect);
+            if summary.expected_matches != Some(summary.total) {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_non_interactive(
     args: &Args,
     mode: OutputMode,
+    domain_label: &str,
     domain: hickory_resolver::proto::rr::Name,
-    record_type: RecordType,
+    record_types: &[RecordType],
     mut servers_to_query: Vec<servers::DnsServer>,
     fetch_options: Option<FetchOptions>,
 ) -> Result<Vec<query::ServerResult>> {
+    if args.authoritative {
+        match query::discover_authoritative_servers(&domain, args.ipv6, args.timeout).await {
+            Ok(auth_servers) => {
+                servers_to_query = servers::append_unique_servers(auth_servers, servers_to_query);
+            }
+            Err(error) => {
+                eprintln!("warning: authoritative discovery failed: {error:#}");
+            }
+        }
+    }
     if let Some(opts) = fetch_options {
         match servers::fetch_public_dns(&opts).await {
             Ok(discovered) => {
@@ -132,9 +156,18 @@ async fn run_non_interactive(
             Err(error) => eprintln!("warning: public resolver discovery failed: {error:#}"),
         }
     }
-    if servers_to_query.is_empty() {
-        bail!("no DNS resolvers available after discovery");
+
+    let (filtered, skipped) = servers::filter_for_transport(servers_to_query, args.transport);
+    if skipped > 0 {
+        eprintln!(
+            "warning: skipped {skipped} resolver(s) without {} metadata",
+            args.transport.as_str()
+        );
     }
+    if filtered.is_empty() {
+        bail!("no DNS resolvers support {}", args.transport.as_str());
+    }
+    let servers_to_query = filtered;
 
     let mut round = 0usize;
     let ctrl_c = tokio::signal::ctrl_c();
@@ -142,42 +175,54 @@ async fn run_non_interactive(
 
     loop {
         round += 1;
-        let (sender, mut receiver) = mpsc::channel(32);
+        let (sender, mut receiver) = mpsc::channel(64);
         let d = domain.clone();
+        let rtypes = record_types.to_vec();
         let s = servers_to_query.clone();
+        let transport = args.transport;
         let timeout = args.timeout;
-        let query_task =
-            tokio::spawn(
-                async move { query::run_queries(d, record_type, s, timeout, sender).await },
-            );
-        let mut results = output::collect_results(&mut receiver).await;
+        let query_task = tokio::spawn(async move {
+            query::run_queries(d, rtypes, s, transport, timeout, sender).await
+        });
+        let mut all_results = output::collect_results(&mut receiver).await;
         receiver.close();
         query_task.await.context("DNS query task panicked")??;
 
-        query::apply_expectations(&mut results, record_type, &args.expect);
-        let summary = query::summarize_with_expectation(&results, &args.expect);
-        query::sort_results(&mut results, args.sort, summary.consensus.as_deref());
+        let mut sections = Vec::with_capacity(record_types.len());
+        let mut sorted_all = Vec::with_capacity(all_results.len());
+        let mut all_converged = true;
+
+        for &rt in record_types {
+            let mut section: Vec<_> = all_results
+                .iter()
+                .filter(|r| r.record_type == rt)
+                .cloned()
+                .collect();
+            query::apply_expectations(&mut section, rt, &args.expect);
+            let summary = query::summarize_with_expectation(&section, &args.expect);
+            query::sort_results(&mut section, args.sort, summary.consensus.as_deref());
+            if !tui::query_converged(&section, &summary, !args.expect.is_empty()) {
+                all_converged = false;
+            }
+            sorted_all.extend(section.iter().cloned());
+            sections.push((rt, section, summary));
+        }
+        all_results = sorted_all;
 
         let now = OffsetDateTime::now_utc();
         match mode {
             OutputMode::Json => {
-                if args.watch.is_some() {
-                    println!(
-                        "{}",
-                        output::render_json_line(
-                            &args.domain,
-                            record_type,
-                            now,
-                            &results,
-                            &summary
-                        )?
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        output::render_json(&args.domain, record_type, now, &results, &summary)?
-                    );
-                }
+                let pretty = args.watch.is_none();
+                println!(
+                    "{}",
+                    output::render_json_bundle(
+                        domain_label,
+                        args.transport,
+                        now,
+                        &sections,
+                        pretty
+                    )?
+                );
             }
             OutputMode::Simple => {
                 if args.watch.is_some() {
@@ -189,25 +234,28 @@ async fn run_non_interactive(
                     }
                     println!("--- Round #{round} · {ts} ---");
                 }
-                print!(
-                    "{}",
-                    output::render_table(&args.domain, record_type, &results, &summary)
-                );
+                for (idx, (rt, section, summary)) in sections.iter().enumerate() {
+                    if idx > 0 {
+                        println!();
+                    }
+                    print!(
+                        "{}",
+                        output::render_table(domain_label, *rt, args.transport, section, summary)
+                    );
+                }
             }
             OutputMode::Interactive => {}
         }
 
         let Some(interval) = args.watch else {
-            return Ok(results);
+            return Ok(all_results);
         };
-        if args.until_propagated
-            && tui::query_converged(&results, &summary, !args.expect.is_empty())
-        {
-            return Ok(results);
+        if args.until_propagated && all_converged {
+            return Ok(all_results);
         }
 
         tokio::select! {
-            _ = &mut ctrl_c => return Ok(results),
+            _ = &mut ctrl_c => return Ok(all_results),
             _ = tokio::time::sleep(interval) => {}
         }
     }

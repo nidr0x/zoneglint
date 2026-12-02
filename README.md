@@ -62,9 +62,12 @@ zoneglint example.com --servers cloudflare,quad9 --timeout 3s
 zoneglint example.com --servers none --server "Home=192.168.1.53:5353" --include-system
 zoneglint example.com --watch 5s --until-propagated --expect 93.184.216.34
 zoneglint example.com --fetch --country US,DE --fetch-count 20 --simple
+zoneglint cloudflare.com -t A,AAAA --transport doh --authoritative
+zoneglint 1.1.1.1 -t PTR --simple
+zoneglint cloudflare.com -t HTTPS --interactive
 ```
 
-By default, queries use the `A` record type. You can also query `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `PTR`, `SRV`, or `CAA`.
+By default, queries use the `A` record type. You can query one or more types (`-t A,AAAA` or repeated `-t`): `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `PTR`, `SRV`, `CAA`, `HTTPS`, `SVCB`, `DS`, `DNSKEY`, `TLSA`, or `SSHFP`. Passing an IPv4 or IPv6 address with `-t PTR` automatically converts it to `.in-addr.arpa.` / `.ip6.arpa.`, and internationalized domain names are converted to Punycode.
 
 | Option | Description |
 | --- | --- |
@@ -85,6 +88,9 @@ By default, queries use the `A` record type. You can also query `AAAA`, `CNAME`,
 | `--until-propagated` | Exit `--watch` once all resolvers agree (and match `--expect` if set). |
 | `--expect` | Assert expected DNS answer record or response code; exits `1` on mismatch. Repeatable. |
 | `--sort` | Sort results by `catalog`, `latency`, `server`, `status`, or `location`. |
+| `--transport` | DNS transport protocol: `udp` (with TCP fallback), `tcp`, `dot`, or `doh`. |
+| `--authoritative`, `-a` | Query the domain's authoritative nameservers as a pinned baseline. |
+| `--interactive`, `-i` | Keep full-screen interactive explorer open (`j`/`k` scroll, `s` sort, `f` filter, `Tab` type, `Enter`/`d` detail, `r` rerun, `q` quit). |
 | `--no-color` | Disable colored output in the terminal (also respects `NO_COLOR`). |
 
 ## Resolver selection
