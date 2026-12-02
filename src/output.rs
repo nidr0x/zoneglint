@@ -5,19 +5,47 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::query::{PropagationSummary, RecordType, ServerResult, outcome_label};
+use crate::query::{PropagationSummary, QueryEvent, RecordType, ServerResult, outcome_label};
 
 pub async fn collect_results(
-    events: &mut tokio::sync::mpsc::Receiver<crate::query::QueryEvent>,
+    events: &mut tokio::sync::mpsc::Receiver<QueryEvent>,
 ) -> Vec<ServerResult> {
     let mut results = Vec::new();
     while let Some(event) = events.recv().await {
-        if let crate::query::QueryEvent::Completed(result) = event {
-            results.push(result);
+        match event {
+            QueryEvent::Discovering | QueryEvent::Started { .. } => {}
+            QueryEvent::DiscoveryWarning(msg) => {
+                eprintln!("warning: public resolver discovery failed: {msg}");
+            }
+            QueryEvent::Completed(result) => {
+                results.push(result);
+            }
         }
     }
     results.sort_by_key(|result| result.catalog_index);
     results
+}
+
+fn format_detail(result: &ServerResult) -> String {
+    if let Some(error) = &result.error {
+        return format!("ERROR: {error}");
+    }
+    let Some(code) = &result.response_code else {
+        return "no response".to_owned();
+    };
+    let mut base = if result.records.is_empty() {
+        format!("{code} (no records)")
+    } else {
+        format!("{code}: {}", result.records.join(", "))
+    };
+    if !result.cname_chain.is_empty() {
+        base.push_str(&format!(" (via {})", result.cname_chain.join(" -> ")));
+    }
+    base
+}
+
+fn format_ttl(ttl: Option<u32>) -> String {
+    ttl.map_or_else(|| "—".to_owned(), |seconds| format!("{seconds}s"))
 }
 
 pub fn render_table(
@@ -26,35 +54,103 @@ pub fn render_table(
     results: &[ServerResult],
     summary: &PropagationSummary,
 ) -> String {
-    let mut output = format!("Zoneglint · {} {}\n", domain, record_type.as_str());
-    output.push_str("SERVER                         IP               LOCATION       RESULT                                      LATENCY    STATUS\n");
-    output.push_str("─────────────────────────────  ───────────────  ─────────────  ─────────────────────────────────────────  ─────────  ─────────────\n");
-    for result in results {
-        let location = result.server.location.as_deref().unwrap_or("—");
-        let detail = if let Some(error) = &result.error {
-            format!("ERROR: {error}")
-        } else if let Some(code) = &result.response_code {
-            if result.records.is_empty() {
-                format!("{code} (no records)")
-            } else {
-                format!("{code}: {}", result.records.join(", "))
+    struct TableRow {
+        server: String,
+        ip: String,
+        location: String,
+        detail: String,
+        ttl: String,
+        latency: String,
+        status: String,
+    }
+
+    let rows: Vec<TableRow> = results
+        .iter()
+        .map(|result| {
+            let status = match (
+                result.error.is_some(),
+                outcome_label(result),
+                summary.consensus.as_deref(),
+            ) {
+                (true, _, _) => "failed",
+                (false, Some(label), Some(consensus)) if label == consensus => "agree",
+                (false, Some(_), _) => "split/unknown",
+                _ => "unknown",
+            };
+            TableRow {
+                server: result.server.name.clone(),
+                ip: result.server.ip.to_string(),
+                location: result.server.location.as_deref().unwrap_or("—").to_owned(),
+                detail: format_detail(result),
+                ttl: format_ttl(result.ttl),
+                latency: format!("{} ms", result.latency_ms),
+                status: status.to_owned(),
             }
-        } else {
-            "no response".to_owned()
-        };
-        let status = match (
-            result.error.is_some(),
-            outcome_label(result),
-            summary.consensus.as_deref(),
-        ) {
-            (true, _, _) => "failed",
-            (false, Some(label), Some(consensus)) if label == consensus => "agree",
-            (false, Some(_), _) => "split/unknown",
-            _ => "unknown",
-        };
+        })
+        .collect();
+
+    let w_server = rows
+        .iter()
+        .map(|r| r.server.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("SERVER".len());
+    let w_ip = rows
+        .iter()
+        .map(|r| r.ip.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("IP".len());
+    let w_loc = rows
+        .iter()
+        .map(|r| r.location.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("LOCATION".len());
+    let w_detail = rows
+        .iter()
+        .map(|r| r.detail.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("RESULT".len());
+    let w_ttl = rows
+        .iter()
+        .map(|r| r.ttl.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("TTL".len());
+    let w_lat = rows
+        .iter()
+        .map(|r| r.latency.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("LATENCY".len());
+    let w_status = rows
+        .iter()
+        .map(|r| r.status.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("STATUS".len());
+
+    let mut output = format!("Zoneglint · {} {}\n", domain, record_type.as_str());
+    output.push_str(&format!(
+        "{:<w_server$}  {:<w_ip$}  {:<w_loc$}  {:<w_detail$}  {:>w_ttl$}  {:>w_lat$}  {:<w_status$}\n",
+        "SERVER", "IP", "LOCATION", "RESULT", "TTL", "LATENCY", "STATUS"
+    ));
+    output.push_str(&format!(
+        "{}  {}  {}  {}  {}  {}  {}\n",
+        "─".repeat(w_server),
+        "─".repeat(w_ip),
+        "─".repeat(w_loc),
+        "─".repeat(w_detail),
+        "─".repeat(w_ttl),
+        "─".repeat(w_lat),
+        "─".repeat(w_status),
+    ));
+    for row in &rows {
         output.push_str(&format!(
-            "{:<29}  {:<15}  {:<12}  {:<40}  {:>6} ms  {}\n",
-            result.server.name, result.server.ip, location, detail, result.latency_ms, status,
+            "{:<w_server$}  {:<w_ip$}  {:<w_loc$}  {:<w_detail$}  {:>w_ttl$}  {:>w_lat$}  {}\n",
+            row.server, row.ip, row.location, row.detail, row.ttl, row.latency, row.status
         ));
     }
     let consensus = summary.consensus.as_deref().unwrap_or("split/unknown");
@@ -62,7 +158,19 @@ pub fn render_table(
         "\nPropagation: {}/{} ({:.1}%) · {}\n",
         summary.propagated, summary.total, summary.percentage, consensus
     ));
+    if summary.groups.len() > 1 {
+        let breakdown: Vec<String> = summary
+            .groups
+            .iter()
+            .map(|group| format!("{}× {}", group.count, group.outcome))
+            .collect();
+        output.push_str(&format!("Groups: {}\n", breakdown.join(" · ")));
+    }
     output
+}
+
+fn str_slice_is_empty(values: &&[String]) -> bool {
+    values.is_empty()
 }
 
 #[derive(Serialize)]
@@ -76,11 +184,16 @@ struct JsonDocument<'a> {
 
 #[derive(Serialize)]
 struct JsonResult<'a> {
+    server_id: &'a str,
     server: &'a str,
     ip: IpAddr,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<&'a str>,
     records: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<u32>,
+    #[serde(skip_serializing_if = "str_slice_is_empty")]
+    cname_chain: &'a [String],
     latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_code: Option<&'a str>,
@@ -106,10 +219,13 @@ pub fn render_json(
         results: results
             .iter()
             .map(|result| JsonResult {
+                server_id: &result.server.id,
                 server: &result.server.name,
                 ip: result.server.ip,
                 location: result.server.location.as_deref(),
                 records: &result.records,
+                ttl: result.ttl,
+                cname_chain: &result.cname_chain,
                 latency_ms: result.latency_ms,
                 response_code: result.response_code.as_deref(),
                 error: result.error.as_deref(),
@@ -118,4 +234,94 @@ pub fn render_json(
         propagation: summary,
     };
     serde_json::to_string_pretty(&document).context("could not serialize DNS results")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::query::summarize;
+    use crate::servers::DnsServer;
+
+    #[test]
+    fn render_table_aligns_long_txt_and_shows_ttl_and_groups() {
+        let long_txt = "\"v=spf1 include:_spf.example.com include:mail.example.net ~all\"";
+        let results = vec![
+            ServerResult {
+                catalog_index: 0,
+                server: DnsServer {
+                    id: "cloudflare".to_owned(),
+                    name: "Cloudflare".to_owned(),
+                    ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    location: Some("Global".to_owned()),
+                },
+                records: vec![long_txt.to_owned()],
+                ttl: Some(300),
+                cname_chain: vec!["alias.example.com.".to_owned()],
+                response_code: Some("NOERROR".to_owned()),
+                latency_ms: 12,
+                error: None,
+            },
+            ServerResult {
+                catalog_index: 1,
+                server: DnsServer {
+                    id: "google".to_owned(),
+                    name: "Google Public DNS".to_owned(),
+                    ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                    location: Some("Global".to_owned()),
+                },
+                records: vec!["\"v=spf1 -all\"".to_owned()],
+                ttl: Some(60),
+                cname_chain: Vec::new(),
+                response_code: Some("NOERROR".to_owned()),
+                latency_ms: 25,
+                error: None,
+            },
+        ];
+        let summary = summarize(&results);
+        let table = render_table("example.com", RecordType::Txt, &results, &summary);
+        assert!(table.contains("TTL"));
+        assert!(table.contains("300s"));
+        assert!(table.contains("(via alias.example.com.)"));
+        assert!(table.contains("Groups: "));
+        let table_lines: Vec<&str> = table.lines().skip(1).take(4).collect();
+        let header_ttl_col = table_lines[0].find("TTL").expect("TTL header");
+        let row1_ttl_col = table_lines[2].find("300s").expect("300s value");
+        let row2_ttl_col = table_lines[3].find("60s").expect("60s value");
+        assert_eq!(header_ttl_col, row1_ttl_col + 1);
+        assert_eq!(header_ttl_col, row2_ttl_col);
+    }
+
+    #[test]
+    fn render_json_includes_ttl_server_id_and_groups() {
+        let results = vec![ServerResult {
+            catalog_index: 0,
+            server: DnsServer {
+                id: "cloudflare".to_owned(),
+                name: "Cloudflare".to_owned(),
+                ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                location: Some("Global".to_owned()),
+            },
+            records: vec!["93.184.216.34".to_owned()],
+            ttl: Some(600),
+            cname_chain: Vec::new(),
+            response_code: Some("NOERROR".to_owned()),
+            latency_ms: 14,
+            error: None,
+        }];
+        let summary = summarize(&results);
+        let json = render_json(
+            "example.com",
+            RecordType::A,
+            OffsetDateTime::UNIX_EPOCH,
+            &results,
+            &summary,
+        )
+        .expect("JSON renders");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed["results"][0]["server_id"], "cloudflare");
+        assert_eq!(parsed["results"][0]["ttl"], 600);
+        assert_eq!(parsed["propagation"]["groups"][0]["count"], 1);
+    }
 }

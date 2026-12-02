@@ -73,6 +73,7 @@ By default, queries use the `A` record type. You can also query `AAAA`, `CNAME`,
 | `--servers` | Choose built-in providers using a comma-separated list of IDs. |
 | `--fetch` | Discover and add resolvers from public-dns.info. |
 | `--fetch-count` | Set the discovery limit from 1 to 500; default is `30`. |
+| `--no-color` | Disable colored output in the terminal (also respects `NO_COLOR`). |
 
 ## Resolver selection
 
@@ -84,10 +85,10 @@ When `--fetch` is enabled, Zoneglint reads `https://public-dns.info/nameservers.
 
 ## Output and consensus
 
-With a terminal attached to stdout, Zoneglint displays progress as replies arrive. Matching answers appear in green, differing answers in yellow, and resolver errors in red. Redirected output uses the plain-text table; use `--json` for machine-readable results. Concurrency is capped at 32 resolver queries.
+With a terminal attached to stdout, Zoneglint displays progress as replies arrive, including resolver location, answer TTL, CNAME chain context, and color-coded status/latency. Redirected output uses a dynamically sized plain-text table; use `--json` for machine-readable results. Concurrency is capped at 32 resolver queries.
 
-The propagation summary groups results by DNS response code and normalized answer records. Empty answers and negative DNS responses count as valid outcomes, while timeouts and transport errors stay in the total without joining a group. The consensus is `null` when the leading group is tied or no valid DNS response was received.
+The propagation summary groups results by DNS response code and normalized answer records. Empty answers and negative DNS responses count as valid outcomes, while timeouts and transport errors stay in the total without joining a group. The consensus is `null` when the leading group is tied or no valid DNS response was received, and all outcome groups are listed in the `groups` breakdown.
 
 ## Network and privacy
 
-Zoneglint sends each requested query over UDP to the IP address of every selected resolver, without using the operating system's resolver. It does not keep query history or forward DNS requests to a Zoneglint service. It contacts public-dns.info only when you pass `--fetch`.
+Zoneglint sends each requested query over UDP (with automatic TCP fallback on truncated or failed UDP replies) to the IP address of every selected resolver, without using the operating system's resolver. It does not keep query history or forward DNS requests to a Zoneglint service. It contacts public-dns.info only when you pass `--fetch`.

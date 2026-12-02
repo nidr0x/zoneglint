@@ -39,6 +39,9 @@ pub struct Args {
 
     #[arg(long, value_parser = parse_fetch_count, default_value_t = 30)]
     pub fetch_count: usize,
+
+    #[arg(long, help = "Disable colored output")]
+    pub no_color: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
