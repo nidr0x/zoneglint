@@ -19,27 +19,50 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let domain = cli::validate_domain(&args.domain)?;
     let record_type = RecordType::try_from(args.record_type.as_str())?;
-    let mut selected =
-        servers::filter_servers(&servers::built_in_servers(), args.servers.as_deref())?;
-
-    if args.fetch {
-        match servers::fetch_public_dns(args.fetch_count).await {
-            Ok(discovered) => {
-                selected = servers::merge_servers(selected, discovered, args.fetch_count);
-            }
-            Err(error) => eprintln!("warning: public resolver discovery failed: {error:#}"),
-        }
-    }
+    let selected = servers::filter_servers(&servers::built_in_servers(), args.servers.as_deref())?;
+    let expected_rows = selected.len()
+        + if args.fetch {
+            args.fetch_count.min(500)
+        } else {
+            0
+        };
+    let color_enabled = !args.no_color && std::env::var_os("NO_COLOR").is_none();
 
     let mode = cli::output_mode(&args, std::io::stdout().is_terminal());
     let (sender, mut receiver) = mpsc::channel(32);
     let timeout = args.timeout;
+    let fetch = args.fetch;
+    let fetch_count = args.fetch_count;
     let query_task = tokio::spawn(async move {
-        query::run_queries(domain, record_type, selected, timeout, sender).await
+        let mut servers_to_query = selected;
+        if fetch {
+            let _ = sender.send(query::QueryEvent::Discovering).await;
+            match servers::fetch_public_dns(fetch_count).await {
+                Ok(discovered) => {
+                    servers_to_query =
+                        servers::merge_servers(servers_to_query, discovered, fetch_count);
+                }
+                Err(error) => {
+                    let _ = sender
+                        .send(query::QueryEvent::DiscoveryWarning(format!("{error:#}")))
+                        .await;
+                }
+            }
+        }
+        query::run_queries(domain, record_type, servers_to_query, timeout, sender).await
     });
 
     let results = match mode {
-        OutputMode::Interactive => tui::run(&args.domain, record_type, &mut receiver).await,
+        OutputMode::Interactive => {
+            tui::run(
+                &args.domain,
+                record_type,
+                expected_rows,
+                color_enabled,
+                &mut receiver,
+            )
+            .await
+        }
         OutputMode::Json | OutputMode::Simple => Ok(output::collect_results(&mut receiver).await),
     };
     receiver.close();

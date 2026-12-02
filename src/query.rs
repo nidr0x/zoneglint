@@ -90,6 +90,8 @@ pub struct ServerResult {
     pub catalog_index: usize,
     pub server: DnsServer,
     pub records: Vec<String>,
+    pub ttl: Option<u32>,
+    pub cname_chain: Vec<String>,
     pub response_code: Option<String>,
     pub latency_ms: u64,
     pub error: Option<String>,
@@ -97,8 +99,17 @@ pub struct ServerResult {
 
 #[derive(Debug)]
 pub enum QueryEvent {
-    Started { total: usize },
+    Discovering,
+    DiscoveryWarning(String),
+    Started { servers: Vec<DnsServer> },
     Completed(ServerResult),
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OutcomeGroup {
+    pub outcome: String,
+    pub count: usize,
+    pub percentage: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,6 +118,7 @@ pub struct PropagationSummary {
     pub total: usize,
     pub percentage: f64,
     pub consensus: Option<String>,
+    pub groups: Vec<OutcomeGroup>,
 }
 
 pub async fn run_queries(
@@ -116,8 +128,13 @@ pub async fn run_queries(
     timeout: Duration,
     events: mpsc::Sender<QueryEvent>,
 ) -> Result<()> {
-    let total = servers.len();
-    if events.send(QueryEvent::Started { total }).await.is_err() {
+    if events
+        .send(QueryEvent::Started {
+            servers: servers.clone(),
+        })
+        .await
+        .is_err()
+    {
         return Ok(());
     }
 
@@ -157,8 +174,9 @@ async fn query_one(
     let mut options = ResolverOpts::default();
     options.timeout = timeout;
     options.attempts = 1;
+    options.try_tcp_on_error = true;
     options.use_hosts_file = ResolveHosts::Never;
-    let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(server.ip)]);
+    let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(server.ip)]);
     let resolver = match Resolver::builder_with_config(config, TokioRuntimeProvider::default())
         .with_options(options)
         .build()
@@ -169,6 +187,8 @@ async fn query_one(
                 catalog_index,
                 server,
                 records: Vec::new(),
+                ttl: None,
+                cname_chain: Vec::new(),
                 response_code: None,
                 latency_ms: 0,
                 error: Some(error.to_string()),
@@ -180,28 +200,45 @@ async fn query_one(
     let lookup =
         tokio::time::timeout(timeout, resolver.lookup(domain, record_type.hickory())).await;
     let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    let (records, response_code, error) = match lookup {
+    let (records, ttl, cname_chain, response_code, error) = match lookup {
         Ok(Ok(lookup)) => {
-            let mut values: Vec<String> = lookup
-                .answers()
-                .iter()
-                .filter(|record| record.record_type() == record_type.hickory())
-                .map(|record| normalize_record(record.data.to_string(), record_type))
-                .collect();
+            let mut values = Vec::new();
+            let mut min_ttl: Option<u32> = None;
+            let mut cnames = Vec::new();
+            for record in lookup.answers() {
+                let rtype = record.record_type();
+                if rtype == record_type.hickory() {
+                    min_ttl = Some(min_ttl.map_or(record.ttl, |current| current.min(record.ttl)));
+                    values.push(normalize_record(record.data.to_string(), record_type));
+                } else if rtype == HickoryRecordType::CNAME && record_type != RecordType::Cname {
+                    let target = normalize_record(record.data.to_string(), RecordType::Cname);
+                    if !cnames.contains(&target) {
+                        cnames.push(target);
+                    }
+                }
+            }
             values.sort();
             values.dedup();
-            (values, Some("NOERROR".to_owned()), None)
+            (values, min_ttl, cnames, Some("NOERROR".to_owned()), None)
         }
         Ok(Err(NetError::Dns(DnsError::NoRecordsFound(no_records)))) => (
+            Vec::new(),
+            None,
             Vec::new(),
             Some(format_response_code(no_records.response_code)),
             None,
         ),
-        Ok(Err(NetError::Dns(DnsError::ResponseCode(code)))) => {
-            (Vec::new(), Some(format_response_code(code)), None)
-        }
-        Ok(Err(error)) => (Vec::new(), None, Some(error.to_string())),
+        Ok(Err(NetError::Dns(DnsError::ResponseCode(code)))) => (
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(format_response_code(code)),
+            None,
+        ),
+        Ok(Err(error)) => (Vec::new(), None, Vec::new(), None, Some(error.to_string())),
         Err(_) => (
+            Vec::new(),
+            None,
             Vec::new(),
             None,
             Some(format!(
@@ -215,6 +252,8 @@ async fn query_one(
         catalog_index,
         server,
         records,
+        ttl,
+        cname_chain,
         response_code,
         latency_ms,
         error,
@@ -262,30 +301,38 @@ fn format_outcome(code: &str, records: &[String]) -> String {
 }
 
 pub fn summarize(results: &[ServerResult]) -> PropagationSummary {
-    let mut groups = HashMap::<(String, Vec<String>), usize>::new();
+    let mut group_counts = HashMap::<(String, Vec<String>), usize>::new();
     for result in results {
         if let Some(key) = outcome_key(result) {
-            *groups.entry(key).or_default() += 1;
+            *group_counts.entry(key).or_default() += 1;
         }
     }
-    let mut largest = 0;
-    let mut leader = None;
-    let mut tied = false;
-    for (key, count) in &groups {
-        if *count > largest {
-            largest = *count;
-            leader = Some(key);
-            tied = false;
-        } else if *count == largest {
-            tied = true;
-        }
-    }
-    let consensus = if tied {
+    let total = results.len();
+    let mut groups: Vec<OutcomeGroup> = group_counts
+        .into_iter()
+        .map(|((code, records), count)| OutcomeGroup {
+            outcome: format_outcome(&code, &records),
+            count,
+            percentage: if total == 0 {
+                0.0
+            } else {
+                count as f64 * 100.0 / total as f64
+            },
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.outcome.cmp(&b.outcome))
+    });
+
+    let largest = groups.first().map_or(0, |group| group.count);
+    let tied = groups.get(1).is_some_and(|second| second.count == largest);
+    let consensus = if largest == 0 || tied {
         None
     } else {
-        leader.map(|(code, records)| format_outcome(code, records))
+        groups.first().map(|group| group.outcome.clone())
     };
-    let total = results.len();
     PropagationSummary {
         propagated: largest,
         total,
@@ -295,5 +342,78 @@ pub fn summarize(results: &[ServerResult]) -> PropagationSummary {
             largest as f64 * 100.0 / total as f64
         },
         consensus,
+        groups,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    fn sample_result(
+        index: usize,
+        name: &str,
+        records: Vec<&str>,
+        response_code: Option<&str>,
+        error: Option<&str>,
+    ) -> ServerResult {
+        ServerResult {
+            catalog_index: index,
+            server: DnsServer {
+                id: name.to_ascii_lowercase(),
+                name: name.to_owned(),
+                ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, index as u8 + 1)),
+                location: Some("Global".to_owned()),
+            },
+            records: records.into_iter().map(str::to_owned).collect(),
+            ttl: Some(300),
+            cname_chain: Vec::new(),
+            response_code: response_code.map(str::to_owned),
+            latency_ms: 20,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn summarize_unanimous_consensus() {
+        let results = vec![
+            sample_result(0, "Cloudflare", vec!["1.2.3.4"], Some("NOERROR"), None),
+            sample_result(1, "Google", vec!["1.2.3.4"], Some("NOERROR"), None),
+        ];
+        let summary = summarize(&results);
+        assert_eq!(summary.propagated, 2);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.consensus.as_deref(), Some("NOERROR: 1.2.3.4"));
+        assert_eq!(summary.groups.len(), 1);
+    }
+
+    #[test]
+    fn summarize_tie_has_no_consensus_and_orders_groups() {
+        let results = vec![
+            sample_result(0, "Cloudflare", vec!["1.2.3.4"], Some("NOERROR"), None),
+            sample_result(1, "Google", vec!["5.6.7.8"], Some("NOERROR"), None),
+            sample_result(2, "Quad9", vec![], None, Some("timeout after 5s")),
+        ];
+        let summary = summarize(&results);
+        assert_eq!(summary.propagated, 1);
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.consensus, None);
+        assert_eq!(summary.groups.len(), 2);
+        assert_eq!(summary.groups[0].outcome, "NOERROR: 1.2.3.4");
+        assert_eq!(summary.groups[1].outcome, "NOERROR: 5.6.7.8");
+    }
+
+    #[test]
+    fn normalize_record_lowercases_host_records_only() {
+        assert_eq!(
+            normalize_record("MX.EXAMPLE.COM.".to_owned(), RecordType::Mx),
+            "mx.example.com."
+        );
+        assert_eq!(
+            normalize_record("v=spf1 -all".to_owned(), RecordType::Txt),
+            "v=spf1 -all"
+        );
     }
 }
